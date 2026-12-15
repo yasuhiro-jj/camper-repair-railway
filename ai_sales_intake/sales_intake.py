@@ -40,7 +40,20 @@ CREATE TABLE IF NOT EXISTS notifications(
 CREATE TABLE IF NOT EXISTS followups(
   id INTEGER PRIMARY KEY, case_id TEXT, kind TEXT, due_at TEXT,
   status TEXT DEFAULT 'pending', note TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS processed_messages(
+  channel TEXT, message_id TEXT, result_json TEXT, processed_at TEXT,
+  PRIMARY KEY(channel, message_id));
 """
+
+# 営業stageの許可遷移（逆行・飛び越しを防ぐ）
+STAGE_TRANSITIONS = {
+    "intake": {"awaiting_reply", "lost"},
+    "awaiting_reply": {"quoted", "lost"},
+    "quoted": {"negotiating", "won", "lost"},
+    "negotiating": {"won", "lost"},
+    "won": set(),
+    "lost": set(),
+}
 
 # 高単価・潜在需要の検知ルール（基盤。価格提示はしない）
 HIGH_VALUE_RULES = [
@@ -137,8 +150,9 @@ class MockImageAnalyzer:
 class SalesIntakeService:
     def __init__(self, db_path: str = ":memory:", chatbot=None, knowledge=None,
                  image_analyzer=None, assignee: str = "担当者"):
-        self.db = sqlite3.connect(db_path)
+        self.db = sqlite3.connect(db_path, timeout=30)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA busy_timeout=30000")
         self.db.executescript(SCHEMA)
         self.store = IntakeStore()
         self.chatbot = chatbot or MockChatbot()
@@ -196,54 +210,78 @@ class SalesIntakeService:
     def handle_message(self, channel: str, external_id: str, talk_id: str,
                        text: str = "", fields: Optional[dict] = None,
                        photos: Optional[list] = None, consent: bool = False,
-                       contact: str = "", now: Optional[datetime] = None) -> dict:
+                       contact: str = "", now: Optional[datetime] = None,
+                       message_id: str = "") -> dict:
         now = now or datetime.now(JST)
-        merged = dict(self.chatbot.extract_fields(text)) if text else {}
-        merged.update({k: v for k, v in (fields or {}).items() if v})
-        if text and not merged.get("symptom"):
-            merged["symptom"] = text
-        case, is_new = self.store.upsert(channel, talk_id, merged, photos, consent)
-        question = self.store.next_question(case)
-        danger = case.status == "escalated"
-        customer_id = self._customer(channel, external_id, contact, consent, now)
-        score, reasons = self.score_case(case.fields, len(case.photos))
-        due = next_business_day_deadline(now)
-        existing = self.db.execute("SELECT * FROM cases WHERE dedupe_key=?",
-                                   (case.dedupe_key,)).fetchone()
-        if existing is None:
-            self.db.execute(
-                "INSERT INTO cases(id,customer_id,channel,talk_id,status,fields_json,"
-                "photo_count,dedupe_key,assignee,response_due_at,last_contact_at,score,"
-                "score_reasons,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (case.case_id, customer_id, channel, talk_id, case.status,
-                 json.dumps(case.fields, ensure_ascii=False), len(case.photos),
-                 case.dedupe_key, self.assignee, _iso(due), _iso(now), score,
-                 json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now)))
-            self._event(case.case_id, "created", {"channel": channel}, now)
-            if danger:
-                self._notify(case.case_id, "danger_escalation",
-                             {"fields": case.fields}, now, due=now)
-            elif case.status == "ready_for_handover":
-                ticket = self.store.handover_ticket(case)
-                self.db.execute("UPDATE cases SET status='registered',stage='awaiting_reply'"
-                                " WHERE id=?", (case.case_id,))
-                self._notify(case.case_id, "handover",
-                             {"ticket": ticket, "score": score, "reasons": reasons},
-                             now, due=due)
-                self._event(case.case_id, "handover", {"due": _iso(due)}, now)
-        else:
-            self.db.execute(
-                "UPDATE cases SET fields_json=?,photo_count=?,score=?,score_reasons=?,"
-                "last_contact_at=?,updated_at=? WHERE id=?",
-                (json.dumps(case.fields, ensure_ascii=False), len(case.photos), score,
-                 json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now), case.case_id))
-            self._event(case.case_id, "merged_duplicate", {"channel": channel}, now)
-        self.db.commit()
-        reply = validate_outgoing(self.chatbot.draft_reply(
-            {"danger": danger, "question": question, "case_id": case.case_id}))
-        return {"case_id": case.case_id, "is_new": is_new, "status": case.status,
-                "question": question, "reply": reply, "score": score,
-                "reasons": reasons, "response_due_at": _iso(due)}
+        # 同時到着でも案件・通知を二重登録しない: 冪等チェックから
+        # processed_messages記録までを単一の書込みトランザクションで行う
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            if message_id:  # webhook再送等の冪等性: 同一メッセージは再処理しない
+                seen = self.db.execute(
+                    "SELECT result_json FROM processed_messages"
+                    " WHERE channel=? AND message_id=?", (channel, message_id)).fetchone()
+                if seen:
+                    result = json.loads(seen["result_json"])
+                    result["duplicate_delivery"] = True
+                    return result
+            merged = dict(self.chatbot.extract_fields(text)) if text else {}
+            merged.update({k: v for k, v in (fields or {}).items() if v})
+            if text and not merged.get("symptom"):
+                merged["symptom"] = text
+            case, is_new = self.store.upsert(channel, talk_id, merged, photos, consent)
+            question = self.store.next_question(case)
+            danger = case.status == "escalated"
+            customer_id = self._customer(channel, external_id, contact, consent, now)
+            score, reasons = self.score_case(case.fields, len(case.photos))
+            due = next_business_day_deadline(now)
+            existing = self.db.execute("SELECT * FROM cases WHERE dedupe_key=?",
+                                       (case.dedupe_key,)).fetchone()
+            if existing is None:
+                self.db.execute(
+                    "INSERT INTO cases(id,customer_id,channel,talk_id,status,fields_json,"
+                    "photo_count,dedupe_key,assignee,response_due_at,last_contact_at,score,"
+                    "score_reasons,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (case.case_id, customer_id, channel, talk_id, case.status,
+                     json.dumps(case.fields, ensure_ascii=False), len(case.photos),
+                     case.dedupe_key, self.assignee, _iso(due), _iso(now), score,
+                     json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now)))
+                self._event(case.case_id, "created", {"channel": channel}, now)
+                if danger:
+                    self._notify(case.case_id, "danger_escalation",
+                                 {"fields": case.fields}, now, due=now)
+                elif case.status == "ready_for_handover":
+                    ticket = self.store.handover_ticket(case)
+                    self.db.execute("UPDATE cases SET status='registered',stage='awaiting_reply'"
+                                    " WHERE id=?", (case.case_id,))
+                    self._notify(case.case_id, "handover",
+                                 {"ticket": ticket, "score": score, "reasons": reasons},
+                                 now, due=due)
+                    self._event(case.case_id, "handover", {"due": _iso(due)}, now)
+            else:
+                self.db.execute(
+                    "UPDATE cases SET fields_json=?,photo_count=?,score=?,score_reasons=?,"
+                    "last_contact_at=?,updated_at=? WHERE id=?",
+                    (json.dumps(case.fields, ensure_ascii=False), len(case.photos), score,
+                     json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now), case.case_id))
+                self._event(case.case_id, "merged_duplicate", {"channel": channel}, now)
+            reply = validate_outgoing(self.chatbot.draft_reply(
+                {"danger": danger, "question": question, "case_id": case.case_id}))
+            result = {"case_id": case.case_id, "is_new": is_new, "status": case.status,
+                      "question": question, "reply": reply, "score": score,
+                      "reasons": reasons, "response_due_at": _iso(due)}
+            if message_id:
+                self.db.execute(
+                    "INSERT OR IGNORE INTO processed_messages VALUES(?,?,?,?)",
+                    (channel, message_id, json.dumps(result, ensure_ascii=False), _iso(now)))
+            return result
+
+        except BaseException:
+            self.db.rollback()
+            raise
+        finally:
+            if self.db.in_transaction:
+                self.db.commit()
 
     # -- 工程4: 未対応リマインダー --
     def run_reminders(self, now: Optional[datetime] = None) -> list[dict]:
@@ -269,6 +307,14 @@ class SalesIntakeService:
     # -- 工程5: 見積り後追客・営業進捗 --
     def record_estimate_sent(self, case_id: str, now: Optional[datetime] = None):
         now = now or datetime.now(JST)
+        row = self.db.execute("SELECT stage,estimate_sent_at FROM cases WHERE id=?",
+                              (case_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"案件がありません: {case_id}")
+        if row["estimate_sent_at"]:  # 二重記録で追客が重複しない
+            return
+        if "quoted" not in STAGE_TRANSITIONS.get(row["stage"], set()):
+            raise ValueError(f"stage遷移不可: {row['stage']} -> quoted")
         self.db.execute("UPDATE cases SET stage='quoted',estimate_sent_at=?,updated_at=?"
                         " WHERE id=?", (_iso(now), _iso(now), case_id))
         for days, kind in ((3, "followup_3d"), (7, "followup_7d")):
@@ -279,7 +325,14 @@ class SalesIntakeService:
         self.db.commit()
 
     def set_stage(self, case_id: str, stage: str, now: Optional[datetime] = None):
-        assert stage in ("intake", "awaiting_reply", "quoted", "negotiating", "won", "lost")
+        if stage not in STAGE_TRANSITIONS:
+            raise ValueError(f"未知のstage: {stage}")
+        row = self.db.execute("SELECT stage FROM cases WHERE id=?",
+                              (case_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"案件がありません: {case_id}")
+        if stage != row["stage"] and stage not in STAGE_TRANSITIONS[row["stage"]]:
+            raise ValueError(f"stage遷移不可: {row['stage']} -> {stage}")
         now = now or datetime.now(JST)
         self.db.execute("UPDATE cases SET stage=?,updated_at=? WHERE id=?",
                         (stage, _iso(now), case_id))
