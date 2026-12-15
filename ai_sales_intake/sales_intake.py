@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Protocol
 
-from intake import DANGER, PROMISE_WORDS, REQUIRED, IntakeStore
+from intake import DANGER, PROMISE_WORDS, REQUIRED, Case, IntakeStore
 
 JST = timezone(timedelta(hours=9))
 
@@ -40,6 +40,9 @@ CREATE TABLE IF NOT EXISTS notifications(
 CREATE TABLE IF NOT EXISTS followups(
   id INTEGER PRIMARY KEY, case_id TEXT, kind TEXT, due_at TEXT,
   status TEXT DEFAULT 'pending', note TEXT, created_at TEXT);
+CREATE TABLE IF NOT EXISTS mail_conversations(
+  external_id TEXT, talk_id TEXT, case_id TEXT, photos_json TEXT, consent INTEGER,
+  PRIMARY KEY(external_id, talk_id));
 CREATE TABLE IF NOT EXISTS processed_messages(
   channel TEXT, message_id TEXT, result_json TEXT, processed_at TEXT,
   PRIMARY KEY(channel, message_id));
@@ -229,7 +232,36 @@ class SalesIntakeService:
             merged.update({k: v for k, v in (fields or {}).items() if v})
             if text and not merged.get("symptom"):
                 merged["symptom"] = text
-            case, is_new = self.store.upsert(channel, talk_id, merged, photos, consent)
+            conversation = None
+            if channel == "mail" and talk_id:
+                conversation = self.db.execute(
+                    "SELECT c.*, m.photos_json, m.consent FROM mail_conversations m"
+                    " JOIN cases c ON c.id=m.case_id WHERE m.external_id=? AND m.talk_id=?",
+                    (external_id, talk_id),
+                ).fetchone()
+            if conversation is not None:
+                saved_fields = json.loads(conversation["fields_json"])
+                for key, value in merged.items():
+                    if value and not saved_fields.get(key):
+                        saved_fields[key] = value
+                saved_photos = list(dict.fromkeys(json.loads(conversation["photos_json"]) + (photos or [])))
+                case = Case(conversation["id"], channel, talk_id, saved_fields,
+                            saved_photos, bool(conversation["consent"]) or consent,
+                            conversation["status"], conversation["dedupe_key"])
+                is_new = False
+            elif channel == "mail" and talk_id:
+                key = self.store._dedupe(talk_id, merged)
+                matching_case = self.db.execute(
+                    "SELECT id, channel FROM cases WHERE dedupe_key=?", (key,),
+                ).fetchone()
+                if matching_case is None or matching_case["channel"] == "mail":
+                    key = hashlib.sha256(json.dumps([channel, external_id, talk_id]).encode()).hexdigest()[:16]
+                case_id = matching_case["id"] if matching_case and matching_case["channel"] != "mail" else "CASE-" + key[:8].upper()
+                case = Case(case_id, channel, talk_id, merged, list(photos or []), consent,
+                            dedupe_key=key)
+                is_new = matching_case is None or matching_case["channel"] == "mail"
+            else:
+                case, is_new = self.store.upsert(channel, talk_id, merged, photos, consent)
             question = self.store.next_question(case)
             danger = case.status == "escalated"
             customer_id = self._customer(channel, external_id, contact, consent, now)
@@ -247,6 +279,14 @@ class SalesIntakeService:
                      case.dedupe_key, self.assignee, _iso(due), _iso(now), score,
                      json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now)))
                 self._event(case.case_id, "created", {"channel": channel}, now)
+            else:
+                self.db.execute(
+                    "UPDATE cases SET fields_json=?,photo_count=?,score=?,score_reasons=?,"
+                    "last_contact_at=?,updated_at=? WHERE id=?",
+                    (json.dumps(case.fields, ensure_ascii=False), len(case.photos), score,
+                     json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now), case.case_id))
+                self._event(case.case_id, "merged_duplicate", {"channel": channel}, now)
+            if existing is None or (conversation is not None and existing["status"] == "hearing"):
                 if danger:
                     self._notify(case.case_id, "danger_escalation",
                                  {"fields": case.fields}, now, due=now)
@@ -258,13 +298,17 @@ class SalesIntakeService:
                                  {"ticket": ticket, "score": score, "reasons": reasons},
                                  now, due=due)
                     self._event(case.case_id, "handover", {"due": _iso(due)}, now)
-            else:
+                if danger:
+                    self.db.execute("UPDATE cases SET status='escalated' WHERE id=?", (case.case_id,))
+            elif conversation is not None:
+                case.status = existing["status"]
+            if channel == "mail" and talk_id:
                 self.db.execute(
-                    "UPDATE cases SET fields_json=?,photo_count=?,score=?,score_reasons=?,"
-                    "last_contact_at=?,updated_at=? WHERE id=?",
-                    (json.dumps(case.fields, ensure_ascii=False), len(case.photos), score,
-                     json.dumps(reasons, ensure_ascii=False), _iso(now), _iso(now), case.case_id))
-                self._event(case.case_id, "merged_duplicate", {"channel": channel}, now)
+                    "INSERT INTO mail_conversations VALUES(?,?,?,?,?)"
+                    " ON CONFLICT(external_id,talk_id) DO UPDATE SET"
+                    " photos_json=excluded.photos_json, consent=excluded.consent",
+                    (external_id, talk_id, case.case_id, json.dumps(case.photos), int(case.consent)),
+                )
             reply = validate_outgoing(self.chatbot.draft_reply(
                 {"danger": danger, "question": question, "case_id": case.case_id}))
             result = {"case_id": case.case_id, "is_new": is_new, "status": case.status,
