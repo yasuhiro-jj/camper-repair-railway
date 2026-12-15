@@ -102,3 +102,38 @@ def test_deadline_skips_sunday():
     assert next_business_day_deadline(sat).weekday() == 0  # 月曜
     fri = datetime(2026, 12, 11, 10, 0, tzinfo=JST)
     assert next_business_day_deadline(fri).weekday() == 5  # 土曜
+
+
+def test_mail_replies_complete_one_case_after_reopening_database():
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory() as directory:
+        db_path = str(Path(directory) / "intake.db")
+        turns = [
+            ({"symptom": FULL["symptom"]}, ["photo"], False),
+            ({k: v for k, v in FULL.items() if k != "symptom"}, [], False),
+            ({}, [], True),
+            ({}, [], True),
+        ]
+        results = []
+        for index, (fields, photos, consent) in enumerate(turns):
+            service = svc(db_path=db_path)
+            results.append(service.handle_message(
+                "mail", "sender", "thread", fields=fields, photos=photos,
+                consent=consent, message_id=f"mail-{index}", now=NOW,
+            ))
+            assert service.db.execute("SELECT COUNT(*) FROM cases").fetchone()[0] == 1
+            assert service.db.execute("SELECT photo_count FROM cases").fetchone()[0] == 1
+            count = service.db.execute(
+                "SELECT COUNT(*) FROM notifications WHERE kind='handover'"
+            ).fetchone()[0]
+            assert count == int(index >= 2)
+            service.db.close()
+
+        assert len({result["case_id"] for result in results}) == 1
+        assert "車種" in results[0]["question"]
+        assert "同意" in results[1]["question"]
+        assert [result["status"] for result in results] == [
+            "hearing", "hearing", "registered", "registered",
+        ]
